@@ -2,6 +2,7 @@ package directives
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
@@ -112,9 +113,85 @@ func formatArgs(args map[string]any) string {
 
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%v", key, args[key]))
+		parts = append(parts, fmt.Sprintf("%s=%s", key, formatArgValue(args[key])))
 	}
 	return strings.Join(parts, ";")
+}
+
+func formatArgValue(value any) string {
+	normalized := normalizeArgValue(reflect.ValueOf(value))
+
+	encoded, err := json.Marshal(normalized)
+	if err == nil {
+		return string(encoded)
+	}
+
+	return fmt.Sprintf("%v", normalized)
+}
+
+func normalizeArgValue(value reflect.Value) any {
+	if !value.IsValid() {
+		return nil
+	}
+
+	for value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return nil
+		}
+		value = value.Elem()
+	}
+
+	switch value.Kind() {
+	case reflect.Bool:
+		return value.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return value.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return value.Uint()
+	case reflect.Float32, reflect.Float64:
+		return value.Float()
+	case reflect.String:
+		return value.String()
+	case reflect.Slice, reflect.Array:
+		items := make([]any, value.Len())
+		for i := 0; i < value.Len(); i++ {
+			items[i] = normalizeArgValue(value.Index(i))
+		}
+		return items
+	case reflect.Map:
+		if value.Type().Key().Kind() == reflect.String {
+			mapped := make(map[string]any, value.Len())
+			for _, key := range value.MapKeys() {
+				mapped[key.String()] = normalizeArgValue(value.MapIndex(key))
+			}
+			return mapped
+		}
+
+		type pair struct {
+			Key   string `json:"key"`
+			Value any    `json:"value"`
+		}
+
+		pairs := make([]pair, 0, value.Len())
+		for _, key := range value.MapKeys() {
+			pairs = append(pairs, pair{
+				Key:   fmt.Sprintf("%v", normalizeArgValue(key)),
+				Value: normalizeArgValue(value.MapIndex(key)),
+			})
+		}
+
+		sort.Slice(pairs, func(i, j int) bool {
+			return pairs[i].Key < pairs[j].Key
+		})
+
+		return pairs
+	default:
+		if value.CanInterface() {
+			return value.Interface()
+		}
+	}
+
+	return fmt.Sprintf("%v", value)
 }
 
 func valueKey(value any) string {
