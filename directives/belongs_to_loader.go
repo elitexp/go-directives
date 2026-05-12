@@ -3,6 +3,7 @@ package directives
 import (
 	"context"
 	"reflect"
+	"runtime"
 	"sync"
 	"time"
 
@@ -35,18 +36,26 @@ func (loader *belongsToBatchLoader) Load(ctx context.Context, parent any) (any, 
 		return nil, nil
 	}
 
+	expected, strictExpected := expectedBatchSize(ctx)
+
 	request := batchRequest{
-		ctx:   ctx,
-		key:   valueKey(foreignValue),
-		value: foreignValue,
-		ch:    make(chan batchResult, 1),
+		ctx:            ctx,
+		key:            valueKey(foreignValue),
+		value:          foreignValue,
+		expected:       expected,
+		strictExpected: strictExpected,
+		ch:             make(chan batchResult, 1),
 	}
 
 	loader.mu.Lock()
 	loader.pending = append(loader.pending, request)
 	if !loader.scheduled {
 		loader.scheduled = true
-		time.AfterFunc(loader.config.batchWait, loader.dispatch)
+		if loader.config.batchWait > 0 {
+			time.AfterFunc(loader.config.batchWait, loader.dispatchLoop)
+		} else {
+			go loader.dispatchLoop()
+		}
 	}
 	loader.mu.Unlock()
 
@@ -58,13 +67,55 @@ func (loader *belongsToBatchLoader) Load(ctx context.Context, parent any) (any, 
 	}
 }
 
-func (loader *belongsToBatchLoader) dispatch() {
-	loader.mu.Lock()
-	requests := loader.pending
-	loader.pending = nil
-	loader.scheduled = false
-	loader.mu.Unlock()
+func (loader *belongsToBatchLoader) dispatchLoop() {
+	const stableRoundsBeforeDispatch = 4
 
+	stableRounds := 0
+	prevPending := -1
+
+	for {
+		loader.mu.Lock()
+		pendingCount := len(loader.pending)
+		if pendingCount == 0 {
+			loader.scheduled = false
+			loader.mu.Unlock()
+			return
+		}
+		maxExpected, strictExpected := maxExpectedBatchSize(loader.pending)
+
+		if pendingCount == prevPending {
+			stableRounds++
+		} else {
+			stableRounds = 0
+			prevPending = pendingCount
+		}
+
+		if maxExpected <= 0 && stableRounds < stableRoundsBeforeDispatch {
+			loader.mu.Unlock()
+			runtime.Gosched()
+			continue
+		}
+
+		if maxExpected > 0 && pendingCount < maxExpected {
+			if strictExpected || stableRounds < stableRoundsBeforeDispatch {
+				loader.mu.Unlock()
+				runtime.Gosched()
+				continue
+			}
+		}
+
+		requests := loader.pending
+		loader.pending = nil
+		loader.mu.Unlock()
+
+		loader.dispatch(requests)
+		stableRounds = 0
+		prevPending = -1
+		runtime.Gosched()
+	}
+}
+
+func (loader *belongsToBatchLoader) dispatch(requests []batchRequest) {
 	if len(requests) == 0 {
 		return
 	}

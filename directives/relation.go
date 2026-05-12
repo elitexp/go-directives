@@ -3,6 +3,7 @@ package directives
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -12,7 +13,7 @@ import (
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
-const defaultBatchWait = time.Millisecond
+const defaultBatchWait = 0
 
 type Relation struct {
 	Kind       string
@@ -135,13 +136,93 @@ func uniqueValues(requests []batchRequest) []any {
 }
 
 type batchRequest struct {
-	ctx   context.Context
-	key   string
-	value any
-	ch    chan batchResult
+	ctx            context.Context
+	key            string
+	value          any
+	expected       int
+	strictExpected bool
+	ch             chan batchResult
 }
 
 type batchResult struct {
 	value any
 	err   error
+}
+
+type expectedBatchSizeContextKey struct{}
+
+type batchSizeHint struct {
+	size int
+}
+
+func withExpectedBatchSize(ctx context.Context, size int) context.Context {
+	if size <= 0 {
+		return ctx
+	}
+
+	return context.WithValue(ctx, expectedBatchSizeContextKey{}, batchSizeHint{size: size})
+}
+
+func expectedBatchSize(ctx context.Context) (int, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+
+	if hint, ok := ctx.Value(expectedBatchSizeContextKey{}).(batchSizeHint); ok && hint.size > 0 {
+		return hint.size, true
+	}
+
+	field := graphql.GetFieldContext(ctx)
+	if field == nil {
+		return 0, false
+	}
+
+	for parent := field.Parent; parent != nil; parent = parent.Parent {
+		if parent.Index == nil || parent.Parent == nil {
+			continue
+		}
+
+		if size := sizedResultLen(parent.Parent.Result); size > 0 {
+			return size, false
+		}
+
+		break
+	}
+
+	return 1, false
+}
+
+func sizedResultLen(result any) int {
+	if result == nil {
+		return 0
+	}
+
+	value := reflect.ValueOf(result)
+	for value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return 0
+		}
+		value = value.Elem()
+	}
+
+	if value.Kind() != reflect.Slice && value.Kind() != reflect.Array {
+		return 0
+	}
+
+	return value.Len()
+}
+
+func maxExpectedBatchSize(requests []batchRequest) (int, bool) {
+	maxExpected := 0
+	strictExpected := false
+	for _, request := range requests {
+		if request.expected > maxExpected {
+			maxExpected = request.expected
+		}
+		if request.strictExpected {
+			strictExpected = true
+		}
+	}
+
+	return maxExpected, strictExpected
 }
