@@ -65,3 +65,15 @@ func (r *Registry) ResolverHasMany(name string) func(ctx context.Context, obj an
 		return resolver(ctx, obj, next, args)
 	}
 }
+
+func (r *Registry) ResolverBelongsTo(name string) func(ctx context.Context, obj any, next graphql.Resolver, table string, foreignKey string, ownerKey string) (any, error) {
+	resolver := r.Resolver(name)
+	return func(ctx context.Context, obj any, next graphql.Resolver, table string, foreignKey string, ownerKey string) (any, error) {
+		args := map[string]any{
+			"table":      table,
+			"foreignKey": foreignKey,
+			"ownerKey":   ownerKey,
+		}
+		return resolver(ctx, obj, next, args)
+	}
+}

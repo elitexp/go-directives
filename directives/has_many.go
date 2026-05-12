@@ -12,22 +12,17 @@ import (
 
 type HasManyDirective struct {
 	BaseDirective
-	orm orm.Orm
+	orm    orm.Orm
+	config relationConfig
 }
 
-func NewHasManyDirective(orm orm.Orm) *HasManyDirective {
-	return &HasManyDirective{orm: orm}
+func NewHasManyDirective(orm orm.Orm, options ...RelationOption) *HasManyDirective {
+	return &HasManyDirective{orm: orm, config: newRelationConfig(options)}
 }
 
 func (d *HasManyDirective) Resolve(ctx context.Context, obj any, next graphql.Resolver, args map[string]any) (any, error) {
 	if obj == nil {
 		return next(ctx)
-	}
-
-	if resolved, err := next(ctx); err != nil {
-		return nil, err
-	} else if hasResolvedValue(resolved) {
-		return resolved, nil
 	}
 
 	table, _ := d.ArgValue("table", "").(string)
@@ -52,41 +47,24 @@ func (d *HasManyDirective) Resolve(ctx context.Context, obj any, next graphql.Re
 		}
 	}
 
-	value := resolveFieldValue(obj, localKey)
-	if value == nil {
-		if empty := emptySliceForField(obj, fieldName); empty != nil {
-			return empty, nil
-		}
-		return []map[string]any{}, nil
+	relation := Relation{
+		Kind:       "hasMany",
+		Table:      table,
+		ForeignKey: foreignKey,
+		LocalKey:   localKey,
+		FieldName:  fieldName,
+		FieldArgs:  d.FieldArgs(),
 	}
 
-	if dest, ok := newSliceForField(obj, fieldName); ok {
-		if err := d.orm.Query().Table(table).Where(foreignKey, value).Get(dest.Interface()); err != nil {
-			return nil, fmt.Errorf("failed to load %s for %s: %w", table, localKey, err)
-		}
-		return dest.Elem().Interface(), nil
-	}
+	loader := batchLoaderInstance(ctx, relationBatchKey(ctx, relation), func() *hasManyBatchLoader {
+		return newHasManyBatchLoader(d.orm, relation, d.config, sliceTypeForField(obj, fieldName))
+	})
 
-	var records []map[string]any
-	if err := d.orm.Query().Table(table).Where(foreignKey, value).Get(&records); err != nil {
+	result, err := loader.Load(ctx, obj)
+	if err != nil {
 		return nil, fmt.Errorf("failed to load %s for %s: %w", table, localKey, err)
 	}
-
-	return records, nil
-}
-
-func hasResolvedValue(value any) bool {
-	if value == nil {
-		return false
-	}
-
-	reflected := reflect.ValueOf(value)
-	switch reflected.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return !reflected.IsNil()
-	default:
-		return true
-	}
+	return result, nil
 }
 
 func resolveFieldValue(obj any, field string) any {
@@ -134,6 +112,15 @@ func newSliceForField(obj any, field string) (reflect.Value, bool) {
 	}
 
 	return reflect.New(fieldValue.Type()), true
+}
+
+func sliceTypeForField(obj any, field string) reflect.Type {
+	fieldValue, ok := findFieldValue(obj, field)
+	if !ok || fieldValue.Kind() != reflect.Slice {
+		return nil
+	}
+
+	return fieldValue.Type()
 }
 
 func emptySliceForField(obj any, field string) any {
