@@ -3,7 +3,6 @@ package directives
 import (
 	"context"
 	"reflect"
-	"runtime"
 	"sync"
 	"time"
 
@@ -51,11 +50,11 @@ func (loader *hasManyBatchLoader) Load(ctx context.Context, parent any) (any, er
 	loader.pending = append(loader.pending, request)
 	if !loader.scheduled {
 		loader.scheduled = true
-		if loader.config.batchWait > 0 {
-			time.AfterFunc(loader.config.batchWait, loader.dispatchLoop)
-		} else {
-			go loader.dispatchLoop()
+		wait := loader.config.batchWait
+		if wait <= 0 {
+			wait = defaultBatchWait
 		}
+		time.AfterFunc(wait, loader.dispatch)
 	}
 	loader.mu.Unlock()
 
@@ -67,55 +66,13 @@ func (loader *hasManyBatchLoader) Load(ctx context.Context, parent any) (any, er
 	}
 }
 
-func (loader *hasManyBatchLoader) dispatchLoop() {
-	const stableRoundsBeforeDispatch = 4
+func (loader *hasManyBatchLoader) dispatch() {
+	loader.mu.Lock()
+	requests := loader.pending
+	loader.pending = nil
+	loader.scheduled = false
+	loader.mu.Unlock()
 
-	stableRounds := 0
-	prevPending := -1
-
-	for {
-		loader.mu.Lock()
-		pendingCount := len(loader.pending)
-		if pendingCount == 0 {
-			loader.scheduled = false
-			loader.mu.Unlock()
-			return
-		}
-		maxExpected, strictExpected := maxExpectedBatchSize(loader.pending)
-
-		if pendingCount == prevPending {
-			stableRounds++
-		} else {
-			stableRounds = 0
-			prevPending = pendingCount
-		}
-
-		if maxExpected <= 0 && stableRounds < stableRoundsBeforeDispatch {
-			loader.mu.Unlock()
-			runtime.Gosched()
-			continue
-		}
-
-		if maxExpected > 0 && pendingCount < maxExpected {
-			if strictExpected || stableRounds < stableRoundsBeforeDispatch {
-				loader.mu.Unlock()
-				runtime.Gosched()
-				continue
-			}
-		}
-
-		requests := loader.pending
-		loader.pending = nil
-		loader.mu.Unlock()
-
-		loader.dispatch(requests)
-		stableRounds = 0
-		prevPending = -1
-		runtime.Gosched()
-	}
-}
-
-func (loader *hasManyBatchLoader) dispatch(requests []batchRequest) {
 	if len(requests) == 0 {
 		return
 	}

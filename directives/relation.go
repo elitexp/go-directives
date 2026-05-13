@@ -14,7 +14,7 @@ import (
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
-const defaultBatchWait = 0
+const defaultBatchWait = time.Millisecond
 
 type Relation struct {
 	Kind       string
@@ -254,16 +254,35 @@ func expectedBatchSize(ctx context.Context) (int, bool) {
 		return 0, false
 	}
 
+	// Walk up through ALL ancestor list levels and compute the product of
+	// their sizes. This gives the total expected number of items at this
+	// nesting depth across all parent branches.
+	//
+	// For example, with query: users { officeUserRoles { role { name } } }
+	//   - role's parent officeUserRoles[i] has a list size of K (per user)
+	//   - officeUserRoles' parent users[j] has a list size of N (total users)
+	//   - product = K * N = total role lookups expected
+	//
+	// Without this, a belongsTo nested under a hasMany only sees the
+	// immediate parent's list size (e.g. 1), causing premature dispatch
+	// and N+1 queries.
+	product := 0
 	for parent := field.Parent; parent != nil; parent = parent.Parent {
 		if parent.Index == nil || parent.Parent == nil {
 			continue
 		}
 
 		if size := sizedResultLen(parent.Parent.Result); size > 0 {
-			return size, false
+			if product == 0 {
+				product = size
+			} else {
+				product *= size
+			}
 		}
+	}
 
-		break
+	if product > 0 {
+		return product, false
 	}
 
 	return 1, false
